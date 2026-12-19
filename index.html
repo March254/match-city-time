@@ -84,15 +84,22 @@
             </div>
 
             <!-- Mode Switcher -->
-            <div class="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 shrink-0">
-                <button id="btnModeUser" onclick="switchMode('user')" class="px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 bg-white text-brand-700 shadow-sm cursor-pointer">
-                    <i data-lucide="user" class="w-4 h-4"></i>
-                    <span>โหมดผู้ใช้</span>
+            <div class="flex items-center gap-2 shrink-0">
+                <button id="syncStatusBtn" onclick="manualSyncFromCloud()" title="คลิกเพื่อดึงข้อมูลล่าสุดจาก Google Sheets"
+                    class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors cursor-pointer">
+                    <span id="syncDot" class="w-2 h-2 rounded-full bg-emerald-500"></span>
+                    <span id="syncText">ซิงก์แล้ว</span>
                 </button>
-                <button id="btnModeAdmin" onclick="requestAdminMode()" class="px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 text-slate-600 hover:text-slate-900 cursor-pointer">
-                    <i data-lucide="shield-check" class="w-4 h-4"></i>
-                    <span>โหมดแอดมิน</span>
-                </button>
+                <div class="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 shrink-0">
+                    <button id="btnModeUser" onclick="switchMode('user')" class="px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 bg-white text-brand-700 shadow-sm cursor-pointer">
+                        <i data-lucide="user" class="w-4 h-4"></i>
+                        <span>โหมดผู้ใช้</span>
+                    </button>
+                    <button id="btnModeAdmin" onclick="requestAdminMode()" class="px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 text-slate-600 hover:text-slate-900 cursor-pointer">
+                        <i data-lucide="shield-check" class="w-4 h-4"></i>
+                        <span>โหมดแอดมิน</span>
+                    </button>
+                </div>
             </div>
         </div>
     </header>
@@ -365,6 +372,7 @@
 
     <script>
         const STORAGE_KEY = 'shift_tracker_match_city_v1';
+        const GOOGLE_SHEET_API_URL = 'https://script.google.com/macros/s/AKfycbz5Vt5XQAkcEagAaargKylQPaGl7zcd23hxUQwDT6K3U0Y56gRdsaTKon0l9h05P0IO/exec';
         const ADMIN_PASS = '1234';
         const DAYS = [
             { id: 'mon', short: 'จันทร์', label: 'วันจันทร์' },
@@ -376,6 +384,12 @@
             { id: 'sun', short: 'อาทิตย์', label: 'วันอาทิตย์' }
         ];
 
+        function getTodayDayId() {
+            const d = new Date().getDay();
+            const map = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+            return map[d] || 'mon';
+        }
+
         let state = null;
         let isAdminAuthenticated = false;
         let currentMode = 'user';
@@ -384,10 +398,94 @@
         let selectedUserDay = getTodayDayId();
         let selectedAdminDay = getTodayDayId();
         let weeklyChartInstance = null;
+        let isSavingToCloud = false;
+        let cloudSyncTimer = null;
 
-        function getTodayDayId() {
-            const map = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-            return map[new Date().getDay()] || 'mon';
+        function setSyncStatus(status, text) {
+            const dot = document.getElementById('syncDot');
+            const label = document.getElementById('syncText');
+            if (!dot || !label) return;
+            label.textContent = text;
+            dot.className = 'w-2 h-2 rounded-full ' + (
+                status === 'loading' ? 'bg-amber-400 animate-pulse'
+                : status === 'error' ? 'bg-rose-500'
+                : 'bg-emerald-500'
+            );
+        }
+
+        function normalizeState(obj) {
+            if (!obj || typeof obj !== 'object') return createDefaultData();
+            if (!obj.bonusRates) obj.bonusRates = { caseBonusPerCase: 500, otBonusPerMinute: 200 };
+            if (!obj.activeSessions) obj.activeSessions = {};
+            if (!obj.dates) obj.dates = getDefaultWeekDates();
+            if (!obj.shifts) obj.shifts = {};
+            if (!obj.employees) obj.employees = [];
+            if (!obj.weeklyTargetHours) obj.weeklyTargetHours = 20;
+            return obj;
+        }
+
+        function saveState() {
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            } catch (e) {}
+            pushStateToCloud();
+        }
+
+        function pushStateToCloud() {
+            if (!GOOGLE_SHEET_API_URL) return;
+            isSavingToCloud = true;
+            setSyncStatus('loading', 'กำลังบันทึก...');
+            if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+            cloudSyncTimer = setTimeout(async () => {
+                try {
+                    await fetch(GOOGLE_SHEET_API_URL, {
+                        method: 'POST',
+                        mode: 'no-cors',
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        body: JSON.stringify(state)
+                    });
+                    setSyncStatus('ok', 'ซิงก์แล้ว');
+                } catch (e) {
+                    setSyncStatus('error', 'ซิงก์ไม่สำเร็จ');
+                } finally {
+                    isSavingToCloud = false;
+                }
+            }, 250);
+        }
+
+        async function loadStateFromCloud(showToastMsg = false) {
+            if (!GOOGLE_SHEET_API_URL || isSavingToCloud) return;
+            try {
+                setSyncStatus('loading', 'กำลังดึงข้อมูล...');
+                const res = await fetch(GOOGLE_SHEET_API_URL + '?t=' + Date.now(), { cache: 'no-store' });
+                if (!res.ok) throw new Error('Network error');
+                const data = await res.json();
+                if (data && Array.isArray(data.employees) && data.employees.length > 0) {
+                    state = normalizeState(data);
+                    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+                    if (!state.employees.some(e => e.id === selectedUserEmpId)) {
+                        selectedUserEmpId = state.employees[0]?.id || '';
+                    }
+                    if (currentMode === 'user') {
+                        renderUserView();
+                    } else if (isAdminAuthenticated) {
+                        if (currentAdminTab === 'employees') renderAdminEmployeesView();
+                        if (currentAdminTab === 'daily') renderAdminDailyView();
+                        if (currentAdminTab === 'weekly') renderAdminWeeklyView();
+                    }
+                    if (showToastMsg) showToast('อัปเดตข้อมูลล่าสุดจาก Google Sheets แล้ว');
+                } else {
+                    // ชีทยังว่างอยู่ → ส่งข้อมูลเริ่มต้นขึ้นไปเก็บไว้
+                    pushStateToCloud();
+                }
+                setSyncStatus('ok', 'ซิงก์แล้ว');
+            } catch (e) {
+                setSyncStatus('error', 'ออฟไลน์');
+            }
+        }
+
+        function manualSyncFromCloud() {
+            loadStateFromCloud(true);
         }
 
         function getDefaultWeekDates() {
@@ -440,18 +538,7 @@
             } catch (e) {
                 state = createDefaultData();
             }
-            if (!state.bonusRates) state.bonusRates = { caseBonusPerCase: 500, otBonusPerMinute: 200 };
-            if (!state.activeSessions) state.activeSessions = {};
-            if (!state.dates) state.dates = getDefaultWeekDates();
-            if (!state.shifts) state.shifts = {};
-            if (!state.employees) state.employees = [];
-            if (!state.weeklyTargetHours) state.weeklyTargetHours = 20;
-        }
-
-        function saveState() {
-            try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-            } catch (e) {}
+            state = normalizeState(state);
         }
 
         function ensureShiftEntry(dayId, empId) {
@@ -1325,13 +1412,15 @@
         }
 
         // ==================== INIT ====================
-        window.onload = function () {
+        window.onload = async function () {
             loadState();
             if (state.employees.length > 0) {
                 selectedUserEmpId = state.employees[0].id;
             }
             renderUserView();
             setInterval(updateLiveClock, 1000);
+            await loadStateFromCloud(false);
+            setInterval(() => loadStateFromCloud(false), 10000);
         };
     </script>
 </body>
